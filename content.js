@@ -56,6 +56,7 @@
   // Service Worker 장기 포트 & 백그라운드 타이머 브리지
   let workerPort = null;
   let pendingSleep = null; // { id, deadline, resolve, fallbackTimer }
+  let activeFetchController = null;
   let sleepSeq = 0;
   let lastSyncTs = 0;
   let syncTimer = null;
@@ -244,6 +245,12 @@
     if (port) {
       try {
         port.postMessage({ type: "SLEEP", id, ms });
+        // SW 종료/메시지 유실 시 무한 대기 방지용 로컬 안전망 타이머
+        pendingSleep.fallbackTimer = setTimeout(() => {
+          if (pendingSleep && pendingSleep.id === id) {
+            resolvePendingSleep();
+          }
+        }, ms + 5000);
         return;
       } catch (_) {}
     }
@@ -255,6 +262,29 @@
       }
     }, ms);
   });
+
+  const fetchWithTimeout = async (url, options, timeoutMs = 30000) => {
+    const controller = new AbortController();
+    activeFetchController = controller;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(`요청 타임아웃 (${Math.round(timeoutMs / 1000)}초)`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (activeFetchController === controller) {
+        activeFetchController = null;
+      }
+    }
+  };
 
   const jitterSleep = (baseMs, maxJitterMs = 2000) => {
     const total = baseMs + Math.floor(Math.random() * maxJitterMs);
@@ -378,17 +408,36 @@
 
     const url = `https://x.com/i/api/graphql/${queryId}/UserRepliesTimeline?variables=${encodeURIComponent(JSON.stringify(variables))}&features=${encodeURIComponent(JSON.stringify(FEATURES))}&fieldToggles=${encodeURIComponent(JSON.stringify(FIELD_TOGGLES))}`;
 
-    const res = await fetch(url, {
-      method: "GET",
-      headers: getHeaders(cfg),
-      credentials: "include"
-    });
+    let res;
+    try {
+      res = await fetchWithTimeout(url, {
+        method: "GET",
+        headers: getHeaders(cfg),
+        credentials: "include"
+      });
+    } catch (err) {
+      if (!isRunning) return null;
+      if (retry < 3) {
+        log(`[네트워크/타임아웃] 타임라인 조회 오류(${err.message}). 5초 후 재시도 (${retry + 1}/3)...`);
+        await interruptibleSleep(5000);
+        if (!isRunning) return null;
+        return fetchTimelinePage(userId, cursor, cfg, retry + 1);
+      }
+      throw new Error(`타임라인 네트워크/타임아웃 재시도 한도(3회) 초과: ${err.message}`);
+    }
 
     if (res.status === 429) {
       if (retry >= 3) throw new Error("타임라인 429 재시도 한도(3회) 초과");
       const waitMs = calcResetWaitMs(res);
       log(`[429] 타임라인 제한. ${Math.ceil(waitMs / 1000)}초 대기 후 재시도 (${retry + 1}/3)...`);
       await interruptibleSleep(waitMs);
+      if (!isRunning) return null;
+      return fetchTimelinePage(userId, cursor, cfg, retry + 1);
+    }
+
+    if (res.status >= 500 && retry < 3) {
+      log(`[HTTP ${res.status}] 타임라인 일시 오류. 5초 후 재시도 (${retry + 1}/3)...`);
+      await interruptibleSleep(5000);
       if (!isRunning) return null;
       return fetchTimelinePage(userId, cursor, cfg, retry + 1);
     }
@@ -430,18 +479,37 @@
       ? { variables: { source_tweet_id: t.sourceTweetId || t.id, dark_request: false }, queryId: deleteRtQid }
       : { variables: { tweet_id: t.id, dark_request: false }, queryId: deleteQid };
 
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: getHeaders(cfg),
-      credentials: "include",
-      body: JSON.stringify(body)
-    });
+    let res;
+    try {
+      res = await fetchWithTimeout(endpoint, {
+        method: "POST",
+        headers: getHeaders(cfg),
+        credentials: "include",
+        body: JSON.stringify(body)
+      });
+    } catch (err) {
+      if (!isRunning) return { aborted: true };
+      if (retry < 3) {
+        log(`[네트워크/타임아웃] 삭제 요청 오류(${err.message}). 5초 후 재시도 (${retry + 1}/3)...`);
+        await interruptibleSleep(5000);
+        if (!isRunning) return { aborted: true };
+        return deleteItem(t, cfg, retry + 1);
+      }
+      throw new Error(`삭제 네트워크/타임아웃 재시도 한도(3회) 초과: ${err.message}`);
+    }
 
     if (res.status === 429) {
       if (retry >= 3) throw new Error("삭제 429 재시도 한도(3회) 초과");
       const waitMs = calcResetWaitMs(res);
       log(`[429] 삭제 제한 감지. ${Math.ceil(waitMs / 1000)}초 대기 후 재시도 (${retry + 1}/3)...`);
       await interruptibleSleep(waitMs);
+      if (!isRunning) return { aborted: true };
+      return deleteItem(t, cfg, retry + 1);
+    }
+
+    if (res.status >= 500 && retry < 3) {
+      log(`[HTTP ${res.status}] 삭제 일시 오류. 5초 후 재시도 (${retry + 1}/3)...`);
+      await interruptibleSleep(5000);
       if (!isRunning) return { aborted: true };
       return deleteItem(t, cfg, retry + 1);
     }
@@ -589,8 +657,10 @@
 
       const bottom = entries.find((e) => e.content?.cursorType === "Bottom")?.content?.value;
       if (!cfg.dryRun) {
-        await saveProgress(processedSet, bottom || cursor);
+        await saveProgress(processedSet, isRunning ? (bottom || cursor) : cursor);
       }
+
+      if (!isRunning) break;
 
       if (isTerminated || !bottom || bottom === cursor) {
         log("타임라인 API 조회 한계/끝 도달 (과거 데이터는 아카이브 모드를 사용하세요).");
@@ -696,6 +766,9 @@
       sendResponse({ ok: true });
     } else if (msg.action === "STOP") {
       isRunning = false;
+      if (activeFetchController) {
+        try { activeFetchController.abort(); } catch (_) {}
+      }
       resolvePendingSleep();
       log("사용자 중단 요청됨.");
       sendResponse({ ok: true });
