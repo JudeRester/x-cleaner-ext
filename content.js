@@ -297,11 +297,13 @@
       const legacy = result?.legacy || result?.tweet?.legacy;
       if (!legacy || legacy.user_id_str !== userId) return;
 
+      const fullText = legacy.full_text || "";
       const isRetweet = Boolean(legacy.retweeted_status_result);
       const isReply = !isRetweet && Boolean(
         legacy.in_reply_to_status_id_str ||
         legacy.in_reply_to_user_id_str ||
-        legacy.in_reply_to_screen_name
+        legacy.in_reply_to_screen_name ||
+        /^@\w+/.test(fullText.trim())
       );
       const isQuote = !isRetweet && Boolean(legacy.is_quote_status);
       const hasMedia = Boolean(
@@ -312,7 +314,7 @@
         id: legacy.id_str,
         sourceTweetId: legacy.retweeted_status_result?.result?.rest_id || null,
         createdAt: new Date(legacy.created_at),
-        text: legacy.full_text || "",
+        text: fullText,
         likes: Number(legacy.favorite_count) || 0,
         rts: Number(legacy.retweet_count) || 0,
         isRetweet,
@@ -504,8 +506,6 @@
     let cursor = startCursor;
     let pageNum = 0;
     const seenInRun = new Set();
-    const rejectCounts = { date: 0, type: 0, media: 0, keyword: 0, protect: 0 };
-    const typeBreakdown = { normal: 0, rt: 0, quote: 0, atStart: 0 };
 
     log(`타임라인 모드 시작 (UserID: ${userId}, DRY_RUN: ${cfg.dryRun}, 이어하기 커서: ${cursor ? "있음" : "처음부터"})`);
 
@@ -514,7 +514,8 @@
       if (!json || !isRunning) break;
 
       pageNum++;
-      const rejects = { date: 0, type: 0, media: 0, keyword: 0, protect: 0 };
+      const rejectCounts = { date: 0, type: 0, media: 0, keyword: 0, protect: 0 };
+      const typeBreakdown = { normal: 0, rt: 0, quote: 0, atStart: 0 };
       let minTs = Infinity;
       let maxTs = -Infinity;
 

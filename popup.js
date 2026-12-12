@@ -71,7 +71,8 @@ const parseArchiveText = (text) => {
     const isReply = !isRetweet && Boolean(
       raw.in_reply_to_status_id_str ||
       raw.in_reply_to_user_id_str ||
-      raw.in_reply_to_screen_name
+      raw.in_reply_to_screen_name ||
+      /^@\w+/.test(fullText.trim())
     );
     const isQuote = !isRetweet && Boolean(
       raw.is_quote_status ||
