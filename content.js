@@ -47,6 +47,8 @@
   };
 
   const FIELD_TOGGLES = { withPayments: false, withArticlePlainText: false };
+  const rejectCounts = { date: 0, type: 0, media: 0, keyword: 0, protect: 0 };
+  const typeBreakdown = { normal: 0, rt: 0, quote: 0, atStart: 0 };
 
   let isRunning = false;
   let logs = [];
@@ -542,7 +544,13 @@
 
         const rejectReason = getRejectReason(t, cfg);
         if (rejectReason) {
-          rejects[rejectReason]++;
+          rejectCounts[rejectReason]++;
+          if (rejectReason === "type") {
+            if (t.isRetweet) typeBreakdown.rt++;
+            else if (t.isQuote) typeBreakdown.quote++;
+            else typeBreakdown.normal++;
+            if (!t.isRetweet && /^@\w+/.test(t.text.trim())) typeBreakdown.atStart++;
+          }
           continue;
         }
         stats.matched++;
@@ -573,7 +581,7 @@
         ? `${new Date(minTs).toISOString().slice(0, 10)}~${new Date(maxTs).toISOString().slice(0, 10)}`
         : "-";
       log(
-        `[페이지 #${pageNum}] 구간:${rangeStr} | 본인:${tweets.length} | 탈락(기간:${rejects.date}, 유형:${rejects.type}, 미디어:${rejects.media}, 키워드:${rejects.keyword}, 보호:${rejects.protect})`
+        `[페이지 #${pageNum}] 구간:${dateRange} | 본인:${tweets.length} | 탈락(기간:${rejectCounts.date}, 유형:${rejectCounts.type}[일반:${typeBreakdown.normal}/RT:${typeBreakdown.rt}/인용:${typeBreakdown.quote}/@시작:${typeBreakdown.atStart}], 미디어:${rejectCounts.media}, 키워드:${rejectCounts.keyword}, 보호:${rejectCounts.protect})`
       );
 
       pushStateToBg(false);
