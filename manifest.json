@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "X Bulk Cleaner (Local)",
+  "version": "3.0.0",
+  "description": "Local browser-session X tweet/reply cleaner with TWAFFLE-style filters, archive support, dynamic rate-limit pacing, and background tab persistence.",
+  "permissions": [
+    "tabs",
+    "storage",
+    "unlimitedStorage"
+  ],
+  "host_permissions": [
+    "https://x.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://x.com/*"
+      ],
+      "js": [
+        "page_hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://x.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

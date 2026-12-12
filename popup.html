@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; }
+    body { width: 380px; font-family: system-ui, -apple-system, sans-serif; font-size: 12px; margin: 12px; color: #111; }
+    h3 { margin: 0 0 6px; font-size: 14px; border-bottom: 1px solid #ddd; padding-bottom: 5px; display: flex; justify-content: space-between; align-items: center; }
+    .badge { font-size: 10px; padding: 2px 7px; border-radius: 10px; background: #eee; color: #333; font-weight: 600; }
+    .badge.running { background: #1d9bf0; color: #fff; }
+    .tab-bar { font-size: 11px; padding: 5px 7px; border-radius: 4px; background: #eef6ff; border: 1px solid #cfe3ff; color: #1d4ed8; margin-bottom: 8px; }
+    .tab-bar.warn { background: #fef2f2; border-color: #fecaca; color: #b91c1c; }
+    .mode-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 8px; }
+    .mode-tab { padding: 6px; border: 1px solid #ccc; border-radius: 4px; background: #f8f8f8; cursor: pointer; font-weight: 600; text-align: center; }
+    .mode-tab.active { background: #111; color: #fff; border-color: #111; }
+    .panel { border: 1px solid #e2e2e2; border-radius: 4px; padding: 8px; margin-bottom: 8px; background: #fafafa; }
+    .hidden { display: none !important; }
+    .row { margin-bottom: 7px; display: flex; flex-direction: column; gap: 3px; }
+    .row:last-child { margin-bottom: 0; }
+    .inline { flex-direction: row; align-items: center; gap: 8px; flex-wrap: wrap; }
+    label { font-weight: 600; color: #222; }
+    .inline label { font-weight: 400; }
+    input[type="text"], input[type="date"], input[type="number"], select {
+      padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; font-size: 12px; width: 100%; background: #fff;
+    }
+    input[type="file"] { font-size: 11px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+    .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-bottom: 8px; text-align: center; }
+    .stat-box { background: #f3f4f6; border: 1px solid #e5e7eb; border-radius: 4px; padding: 4px 2px; }
+    .stat-box .num { font-size: 13px; font-weight: 700; color: #111; }
+    .stat-box .lbl { font-size: 10px; color: #555; }
+    button { padding: 7px 10px; border: none; border-radius: 4px; cursor: pointer; font-weight: 600; font-size: 12px; }
+    #btnStart { background: #1d9bf0; color: #fff; flex: 1; }
+    #btnStop { background: #e0245e; color: #fff; flex: 1; }
+    #btnResetProgress { background: #e5e7eb; color: #222; padding: 4px 8px; font-size: 11px; }
+    #status { background: #111; color: #e5e7eb; border-radius: 4px; padding: 6px; height: 110px; overflow-y: auto; white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 11px; line-height: 1.35; }
+    details { margin-bottom: 8px; border: 1px solid #e2e2e2; padding: 6px 8px; border-radius: 4px; }
+    summary { cursor: pointer; font-weight: 600; }
+    .hint { font-size: 11px; color: #555; margin-top: 2px; }
+  </style>
+</head>
+<body>
+  <h3>
+    <span>X 트윗/답글 필터 삭제기 v3</span>
+    <span id="runBadge" class="badge">대기</span>
+  </h3>
+
+  <div id="tabBar" class="tab-bar">x.com 탭 확인 중...</div>
+
+  <div class="mode-tabs">
+    <div id="tabTimeline" class="mode-tab active" data-mode="timeline">타임라인 API 모드</div>
+    <div id="tabArchive" class="mode-tab" data-mode="archive">아카이브 모드 (tweets.js)</div>
+  </div>
+
+  <div id="archivePanel" class="panel hidden">
+    <div class="row">
+      <label>X 아카이브 파일 선택 (data/tweets.js, 복수 선택 가능)</label>
+      <input type="file" id="archiveFiles" accept=".js,.json" multiple />
+      <div id="archiveSummary" class="hint">선택된 아카이브 파일 없음</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="row">
+      <label>기간 설정 (작성일 기준, 비우면 제한 없음)</label>
+      <div class="grid2">
+        <input type="date" id="dateFrom" title="시작일 (이후)" />
+        <input type="date" id="dateTo" title="종료일 (이전)" />
+      </div>
+    </div>
+
+    <div class="row">
+      <label>삭제 대상 유형</label>
+      <div class="inline">
+        <label><input type="checkbox" id="typeTweet" /> 일반 트윗</label>
+        <label><input type="checkbox" id="typeReply" checked /> 답글</label>
+        <label><input type="checkbox" id="typeQuote" /> 인용</label>
+        <label><input type="checkbox" id="typeRetweet" /> 리트윗</label>
+      </div>
+    </div>
+
+    <div class="row">
+      <label>미디어 필터</label>
+      <select id="mediaFilter">
+        <option value="all">전체 (상관없음)</option>
+        <option value="only">미디어 포함 트윗만 삭제</option>
+        <option value="exclude">미디어 없는 트윗만 삭제</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <label>포함 키워드 (쉼표 구분, 비우면 전체)</label>
+      <input type="text" id="includeKeywords" placeholder="예: 공지, 이벤트" />
+    </div>
+
+    <div class="row">
+      <label>제외 키워드 (포함 시 삭제 보호, 쉼표 구분)</label>
+      <input type="text" id="excludeKeywords" placeholder="예: 박제, 중요" />
+    </div>
+
+    <div class="row">
+      <label>인기 트윗 보호 (이상일 경우 삭제 제외, 0=미사용)</label>
+      <div class="grid2">
+        <input type="number" id="protectLikes" min="0" value="0" placeholder="마음 수" />
+        <input type="number" id="protectRts" min="0" value="0" placeholder="RT 수" />
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="row inline" style="justify-content: space-between;">
+      <label><input type="checkbox" id="dryRun" checked /> <strong>DRY RUN (실제 삭제 안 함)</strong></label>
+      <label><input type="checkbox" id="resumeProgress" checked /> 이어서 실행</label>
+    </div>
+    <div class="grid3" style="margin-top:6px;">
+      <div>
+        <label style="font-size:11px;">단건 딜레이(ms)</label>
+        <input type="number" id="delayMs" value="4000" min="1000" step="500" />
+      </div>
+      <div>
+        <label style="font-size:11px;">쿨다운 주기(건)</label>
+        <input type="number" id="cooldownEvery" value="30" min="5" />
+      </div>
+      <div>
+        <label style="font-size:11px;">쿨다운 휴식(초)</label>
+        <input type="number" id="cooldownSec" value="60" min="10" />
+      </div>
+    </div>
+    <div class="row inline" style="margin-top:6px; justify-content: space-between;">
+      <span id="progressInfo" class="hint">저장된 처리 기록: 0건</span>
+      <button id="btnResetProgress" type="button">진행 기록 초기화</button>
+    </div>
+  </div>
+
+  <details>
+    <summary>고급 설정 (User ID / Query ID / Transaction ID)</summary>
+    <div class="row" style="margin-top:6px;">
+      <label>User ID (비우면 twid 쿠키에서 자동 추출)</label>
+      <input type="text" id="userId" placeholder="예: 257089500" />
+      <label>UserRepliesTimeline Query ID</label>
+      <input type="text" id="repliesQueryId" value="wx8Axy-IrFCQnwCuW2NuRA" />
+      <label>DeleteTweet Query ID</label>
+      <input type="text" id="deleteQueryId" value="nxpZCY2K-I6QoFHAHeojFQ" />
+      <label>DeleteRetweet Query ID (타임라인 모드 RT 취소 시 선택)</label>
+      <input type="text" id="deleteRtQueryId" placeholder="비우면 DeleteTweet 폴백 시도" />
+      <label>x-client-transaction-id (선택, 403/404 폴백용)</label>
+      <input type="text" id="txId" placeholder="평소에는 비워두세요" />
+      <div id="hookStatus" class="hint">Query ID 자동 감지 대기 중 (x.com 활동 시 자동 갱신)</div>
+    </div>
+  </details>
+
+  <div class="stats">
+    <div class="stat-box"><div id="stScanned" class="num">0</div><div class="lbl">스캔</div></div>
+    <div class="stat-box"><div id="stMatched" class="num">0</div><div class="lbl">매칭</div></div>
+    <div class="stat-box"><div id="stDeleted" class="num">0</div><div class="lbl">삭제</div></div>
+    <div class="stat-box"><div id="stSkipped" class="num">0</div><div class="lbl">스킵</div></div>
+  </div>
+
+  <div class="row inline" style="margin-bottom:8px;">
+    <button id="btnStart" type="button">실행</button>
+    <button id="btnStop" type="button">중단</button>
+  </div>
+
+  <div id="status">대기 중... (x.com 탭이 열려 있으면 다른 탭에서도 제어 가능)</div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
