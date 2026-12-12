@@ -298,7 +298,11 @@
       if (!legacy || legacy.user_id_str !== userId) return;
 
       const isRetweet = Boolean(legacy.retweeted_status_result);
-      const isReply = !isRetweet && Boolean(legacy.in_reply_to_status_id_str);
+      const isReply = !isRetweet && Boolean(
+        legacy.in_reply_to_status_id_str ||
+        legacy.in_reply_to_user_id_str ||
+        legacy.in_reply_to_screen_name
+      );
       const isQuote = !isRetweet && Boolean(legacy.is_quote_status);
       const hasMedia = Boolean(
         legacy.extended_entities?.media?.length || legacy.entities?.media?.length
@@ -331,32 +335,32 @@
     return items;
   };
 
-  const matchesFilter = (t, cfg) => {
-    if (cfg.dateFrom && t.createdAt < new Date(`${cfg.dateFrom}T00:00:00`)) return false;
-    if (cfg.dateTo && t.createdAt > new Date(`${cfg.dateTo}T23:59:59.999`)) return false;
+  const getRejectReason = (t, cfg) => {
+    if (cfg.dateFrom && t.createdAt < new Date(`${cfg.dateFrom}T00:00:00`)) return "date";
+    if (cfg.dateTo && t.createdAt > new Date(`${cfg.dateTo}T23:59:59.999`)) return "date";
 
     const typeMatch =
       (cfg.types.retweet && t.isRetweet) ||
       (cfg.types.reply && t.isReply) ||
       (cfg.types.quote && t.isQuote) ||
       (cfg.types.tweet && t.isNormal);
-    if (!typeMatch) return false;
+    if (!typeMatch) return "type";
 
-    if (cfg.mediaFilter === "only" && !t.hasMedia) return false;
-    if (cfg.mediaFilter === "exclude" && t.hasMedia) return false;
+    if (cfg.mediaFilter === "only" && !t.hasMedia) return "media";
+    if (cfg.mediaFilter === "exclude" && t.hasMedia) return "media";
 
     const lowerText = t.text.toLowerCase();
     if (cfg.includeKeywords.length > 0) {
-      if (!cfg.includeKeywords.some((kw) => lowerText.includes(kw.toLowerCase()))) return false;
+      if (!cfg.includeKeywords.some((kw) => lowerText.includes(kw.toLowerCase()))) return "keyword";
     }
     if (cfg.excludeKeywords.length > 0) {
-      if (cfg.excludeKeywords.some((kw) => lowerText.includes(kw.toLowerCase()))) return false;
+      if (cfg.excludeKeywords.some((kw) => lowerText.includes(kw.toLowerCase()))) return "keyword";
     }
 
-    if (cfg.protectLikes > 0 && t.likes >= cfg.protectLikes) return false;
-    if (cfg.protectRts > 0 && t.rts >= cfg.protectRts) return false;
+    if (cfg.protectLikes > 0 && t.likes >= cfg.protectLikes) return "protect";
+    if (cfg.protectRts > 0 && t.rts >= cfg.protectRts) return "protect";
 
-    return true;
+    return null;
   };
 
   const fetchTimelinePage = async (userId, cursor, cfg, retry = 0) => {
@@ -498,6 +502,7 @@
   const runTimelineMode = async (cfg, processedSet, startCursor) => {
     const userId = resolveUserId(cfg.userId);
     let cursor = startCursor;
+    let pageNum = 0;
     const seenInRun = new Set();
 
     log(`타임라인 모드 시작 (UserID: ${userId}, DRY_RUN: ${cfg.dryRun}, 이어하기 커서: ${cursor ? "있음" : "처음부터"})`);
@@ -505,6 +510,11 @@
     while (isRunning) {
       const json = await fetchTimelinePage(userId, cursor, cfg);
       if (!json || !isRunning) break;
+
+      pageNum++;
+      const rejects = { date: 0, type: 0, media: 0, keyword: 0, protect: 0 };
+      let minTs = Infinity;
+      let maxTs = -Infinity;
 
       const instructions = json?.data?.user?.result?.timeline?.timeline?.instructions || [];
       const addEntries = instructions.find((i) => i.type === "TimelineAddEntries");
@@ -519,12 +529,22 @@
         seenInRun.add(t.id);
         stats.scanned++;
 
+        const ts = t.createdAt.getTime();
+        if (Number.isFinite(ts)) {
+          if (ts < minTs) minTs = ts;
+          if (ts > maxTs) maxTs = ts;
+        }
+
         if (processedSet.has(t.id)) {
           stats.skipped++;
           continue;
         }
 
-        if (!matchesFilter(t, cfg)) continue;
+        const rejectReason = getRejectReason(t, cfg);
+        if (rejectReason) {
+          rejects[rejectReason]++;
+          continue;
+        }
         stats.matched++;
 
         if (cfg.dryRun) {
@@ -548,6 +568,13 @@
           await applyPacing(stats.deleted, cfg);
         }
       }
+
+      const rangeStr = Number.isFinite(minTs)
+        ? `${new Date(minTs).toISOString().slice(0, 10)}~${new Date(maxTs).toISOString().slice(0, 10)}`
+        : "-";
+      log(
+        `[페이지 #${pageNum}] 구간:${rangeStr} | 본인:${tweets.length} | 탈락(기간:${rejects.date}, 유형:${rejects.type}, 미디어:${rejects.media}, 키워드:${rejects.keyword}, 보호:${rejects.protect})`
+      );
 
       pushStateToBg(false);
 
