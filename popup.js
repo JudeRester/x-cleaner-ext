@@ -2,13 +2,16 @@ const $ = (id) => document.getElementById(id);
 
 let currentMode = "timeline";
 let loadedArchiveTweets = [];
+let cachedDetectedQueryIds = {};
 
 const setMode = (mode) => {
   currentMode = mode === "archive" ? "archive" : "timeline";
   $("tabTimeline").classList.toggle("active", currentMode === "timeline");
   $("tabArchive").classList.toggle("active", currentMode === "archive");
   $("archivePanel").classList.toggle("hidden", currentMode !== "archive");
+  $("endpointRow").classList.toggle("hidden", currentMode !== "timeline");
   updateArchivePreview();
+  updateEndpointPreview();
 };
 
 $("tabTimeline").addEventListener("click", () => setMode("timeline"));
@@ -16,6 +19,7 @@ $("tabArchive").addEventListener("click", () => setMode("archive"));
 
 const getConfig = () => ({
   mode: currentMode,
+  timelineEndpoint: $("timelineEndpoint").value,
   dateFrom: $("dateFrom").value,
   dateTo: $("dateTo").value,
   types: {
@@ -35,11 +39,83 @@ const getConfig = () => ({
   cooldownEvery: Math.max(5, Number($("cooldownEvery").value) || 30),
   cooldownSec: Math.max(10, Number($("cooldownSec").value) || 60),
   userId: $("userId").value.trim(),
+  originalsQueryId: $("originalsQueryId").value.trim(),
+  tweetsAndRepliesQueryId: $("tweetsAndRepliesQueryId").value.trim(),
   repliesQueryId: $("repliesQueryId").value.trim(),
+  repostsQueryId: $("repostsQueryId").value.trim(),
   deleteQueryId: $("deleteQueryId").value.trim(),
   deleteRtQueryId: $("deleteRtQueryId").value.trim(),
   txId: $("txId").value.trim()
 });
+
+const resolvePreviewEndpoint = (cfg) => {
+  if (cfg.timelineEndpoint && cfg.timelineEndpoint !== "auto") {
+    return { op: cfg.timelineEndpoint, isAuto: false };
+  }
+  const { tweet, reply, quote, retweet } = cfg.types;
+  if (reply && !tweet && !quote && !retweet) {
+    const hasRepliesId = Boolean(cachedDetectedQueryIds.UserRepliesTimeline || cfg.repliesQueryId);
+    return { op: hasRepliesId ? "UserRepliesTimeline" : "UserTweetsAndReplies", isAuto: true };
+  }
+  if (retweet && !tweet && !quote && !reply) {
+    const hasRepostsId = Boolean(cachedDetectedQueryIds.UserRepostsTimeline || cfg.repostsQueryId);
+    return { op: hasRepostsId ? "UserRepostsTimeline" : "UserTweetsAndReplies", isAuto: true };
+  }
+  if (!reply && !retweet && (tweet || quote)) {
+    return { op: "UserOriginalsTimeline", isAuto: true };
+  }
+  return { op: "UserTweetsAndReplies", isAuto: true };
+};
+
+const getPreviewQueryId = (op, cfg) => {
+  if (cachedDetectedQueryIds[op]) return { id: cachedDetectedQueryIds[op], source: "자동감지" };
+  const map = {
+    UserOriginalsTimeline: cfg.originalsQueryId,
+    UserTweetsAndReplies: cfg.tweetsAndRepliesQueryId,
+    UserRepliesTimeline: cfg.repliesQueryId,
+    UserRepostsTimeline: cfg.repostsQueryId
+  };
+  return { id: map[op] || "", source: map[op] ? "설정값" : "없음" };
+};
+
+const updateEndpointPreview = () => {
+  const box = $("endpointRow");
+  const hint = $("endpointHint");
+  if (!box || !hint) return;
+
+  const cfg = getConfig();
+  const anyType = Object.values(cfg.types).some(Boolean);
+  if (!anyType) {
+    box.classList.add("warn");
+    hint.textContent = "삭제 대상 유형을 최소 1개 이상 선택하세요.";
+    return;
+  }
+
+  const { op, isAuto } = resolvePreviewEndpoint(cfg);
+  const { id, source } = getPreviewQueryId(op, cfg);
+
+  let warnMsg = "";
+  if (!id) {
+    warnMsg = `${op} Query ID가 비어 있습니다. x.com 프로필 탭을 열거나 고급 설정에 입력하세요.`;
+  } else if (!isAuto) {
+    if (op === "UserRepliesTimeline" && !cfg.types.reply) {
+      warnMsg = "주의: 답글이 해제되어 있는데 UserRepliesTimeline(답글 전용)으로 고정되어 있습니다.";
+    } else if (op === "UserOriginalsTimeline" && cfg.types.reply) {
+      warnMsg = "주의: 답글이 선택되어 있는데 UserOriginalsTimeline은 답글을 포함하지 않을 수 있습니다.";
+    } else if (op === "UserRepostsTimeline" && !cfg.types.retweet) {
+      warnMsg = "주의: 리트윗이 해제되어 있는데 UserRepostsTimeline(리트윗 전용)으로 고정되어 있습니다.";
+    }
+  }
+
+  if (warnMsg) {
+    box.classList.add("warn");
+    hint.textContent = warnMsg;
+  } else {
+    box.classList.remove("warn");
+    const modeLabel = isAuto ? "자동 선택" : "수동 고정";
+    hint.textContent = `적용 API: ${op} (${modeLabel} · ${source} ${id.slice(0, 8)}…)`;
+  }
+};
 
 const parseArchiveText = (text) => {
   const trimmed = text.trim();
@@ -168,9 +244,38 @@ $("archiveFiles").addEventListener("change", async (e) => {
   "dateFrom", "dateTo", "typeTweet", "typeReply", "typeQuote", "typeRetweet",
   "mediaFilter", "includeKeywords", "excludeKeywords", "protectLikes", "protectRts"
 ].forEach((id) => {
-  $(id).addEventListener("input", updateArchivePreview);
-  $(id).addEventListener("change", updateArchivePreview);
+  $(id).addEventListener("input", () => {
+    updateArchivePreview();
+    updateEndpointPreview();
+  });
+  $(id).addEventListener("change", () => {
+    updateArchivePreview();
+    updateEndpointPreview();
+  });
 });
+
+[
+  "timelineEndpoint", "originalsQueryId", "tweetsAndRepliesQueryId",
+  "repliesQueryId", "repostsQueryId"
+].forEach((id) => {
+  $(id).addEventListener("input", updateEndpointPreview);
+  $(id).addEventListener("change", updateEndpointPreview);
+});
+
+const updateQidTag = (tagId, detected, fallbackValue) => {
+  const el = $(tagId);
+  if (!el) return;
+  if (detected) {
+    el.textContent = "자동감지";
+    el.classList.add("detected");
+  } else if (fallbackValue) {
+    el.textContent = "기본값";
+    el.classList.remove("detected");
+  } else {
+    el.textContent = "미감지";
+    el.classList.remove("detected");
+  }
+};
 
 const refreshProgressInfo = async () => {
   const { progressState, detectedQueryIds } = await chrome.storage.local.get([
@@ -178,8 +283,24 @@ const refreshProgressInfo = async () => {
     "detectedQueryIds"
   ]);
   const count = progressState?.processedIds?.length || 0;
-  const cursorNote = progressState?.lastCursor ? " / 커서 저장됨" : "";
+  const cursorOps = Object.keys(progressState?.cursorsByOp || {}).filter(
+    (k) => Boolean(progressState.cursorsByOp[k])
+  );
+  let cursorNote = "";
+  if (cursorOps.length > 0) {
+    cursorNote = ` / 커서: ${cursorOps.map((op) => op.replace(/^User|Timeline$/g, "")).join(", ")}`;
+  } else if (progressState?.lastCursor) {
+    cursorNote = " / 커서 저장됨";
+  }
   $("progressInfo").textContent = `저장된 처리 기록: ${count.toLocaleString()}건${cursorNote}`;
+
+  cachedDetectedQueryIds = detectedQueryIds || {};
+  updateQidTag("tagOriginals", cachedDetectedQueryIds.UserOriginalsTimeline, $("originalsQueryId").value);
+  updateQidTag("tagTweetsAndReplies", cachedDetectedQueryIds.UserTweetsAndReplies, $("tweetsAndRepliesQueryId").value);
+  updateQidTag("tagReplies", cachedDetectedQueryIds.UserRepliesTimeline, $("repliesQueryId").value);
+  updateQidTag("tagReposts", cachedDetectedQueryIds.UserRepostsTimeline, $("repostsQueryId").value);
+  updateQidTag("tagDelete", cachedDetectedQueryIds.DeleteTweet, $("deleteQueryId").value);
+  updateQidTag("tagDeleteRt", cachedDetectedQueryIds.DeleteRetweet, $("deleteRtQueryId").value);
 
   if (detectedQueryIds) {
     const ops = Object.entries(detectedQueryIds)
@@ -189,6 +310,7 @@ const refreshProgressInfo = async () => {
       $("hookStatus").textContent = `자동 감지됨: ${ops}`;
     }
   }
+  updateEndpointPreview();
 };
 
 const syncStatus = async () => {
@@ -281,7 +403,7 @@ $("btnResetProgress").addEventListener("click", async () => {
   try {
     await chrome.runtime.sendMessage({ action: "RESET_UI_STATE" });
   } catch (_) {}
-  $("status").textContent = "진행 기록(처리 완료 ID 및 커서)을 초기화했습니다.";
+  $("status").textContent = "진행 기록(처리 완료 ID 및 엔드포인트별 커서)을 초기화했습니다.";
   $("stScanned").textContent = "0";
   $("stMatched").textContent = "0";
   $("stDeleted").textContent = "0";
@@ -290,8 +412,11 @@ $("btnResetProgress").addEventListener("click", async () => {
 });
 
 chrome.storage.local.get(["savedConfig", "detectedQueryIds"], ({ savedConfig, detectedQueryIds }) => {
+  cachedDetectedQueryIds = detectedQueryIds || {};
+
   if (savedConfig) {
     setMode(savedConfig.mode || "timeline");
+    $("timelineEndpoint").value = savedConfig.timelineEndpoint || "auto";
     $("dateFrom").value = savedConfig.dateFrom || "";
     $("dateTo").value = savedConfig.dateTo || "";
     $("typeTweet").checked = Boolean(savedConfig.types?.tweet);
@@ -309,14 +434,26 @@ chrome.storage.local.get(["savedConfig", "detectedQueryIds"], ({ savedConfig, de
     $("cooldownEvery").value = savedConfig.cooldownEvery || 30;
     $("cooldownSec").value = savedConfig.cooldownSec || 60;
     if (savedConfig.userId) $("userId").value = savedConfig.userId;
+    if (savedConfig.originalsQueryId) $("originalsQueryId").value = savedConfig.originalsQueryId;
+    if (savedConfig.tweetsAndRepliesQueryId) $("tweetsAndRepliesQueryId").value = savedConfig.tweetsAndRepliesQueryId;
     if (savedConfig.repliesQueryId) $("repliesQueryId").value = savedConfig.repliesQueryId;
+    if (savedConfig.repostsQueryId) $("repostsQueryId").value = savedConfig.repostsQueryId;
     if (savedConfig.deleteQueryId) $("deleteQueryId").value = savedConfig.deleteQueryId;
     if (savedConfig.deleteRtQueryId) $("deleteRtQueryId").value = savedConfig.deleteRtQueryId;
     if (savedConfig.txId) $("txId").value = savedConfig.txId;
   }
 
+  if (detectedQueryIds?.UserOriginalsTimeline) {
+    $("originalsQueryId").value = detectedQueryIds.UserOriginalsTimeline;
+  }
+  if (detectedQueryIds?.UserTweetsAndReplies) {
+    $("tweetsAndRepliesQueryId").value = detectedQueryIds.UserTweetsAndReplies;
+  }
   if (detectedQueryIds?.UserRepliesTimeline) {
     $("repliesQueryId").value = detectedQueryIds.UserRepliesTimeline;
+  }
+  if (detectedQueryIds?.UserRepostsTimeline) {
+    $("repostsQueryId").value = detectedQueryIds.UserRepostsTimeline;
   }
   if (detectedQueryIds?.DeleteTweet) {
     $("deleteQueryId").value = detectedQueryIds.DeleteTweet;
@@ -324,6 +461,8 @@ chrome.storage.local.get(["savedConfig", "detectedQueryIds"], ({ savedConfig, de
   if (detectedQueryIds?.DeleteRetweet && !$("deleteRtQueryId").value) {
     $("deleteRtQueryId").value = detectedQueryIds.DeleteRetweet;
   }
+
+  updateEndpointPreview();
 });
 
 setInterval(syncStatus, 1000);

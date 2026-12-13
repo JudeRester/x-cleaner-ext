@@ -1,5 +1,5 @@
 (() => {
-  const TARGET_OPS = /\/i\/api\/graphql\/([^/?#]+)\/(UserRepliesTimeline|DeleteTweet|DeleteRetweet)\b/;
+  const TARGET_OPS = /\/i\/api\/graphql\/([^/?#]+)\/(UserOriginalsTimeline|UserTweetsAndReplies|UserRepliesTimeline|UserRepostsTimeline|DeleteTweet|DeleteRetweet)\b/;
 
   const reportUrl = (url) => {
     try {
