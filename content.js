@@ -62,7 +62,7 @@
 
   // Service Worker 장기 포트 & 백그라운드 타이머 브리지
   let workerPort = null;
-  let pendingSleep = null; // { id, deadline, resolve, fallbackTimer }
+  let pendingSleep = null; // { id, deadline, resolve, fallbackTimer, watchdogInterval }
   let activeFetchController = null;
   let sleepSeq = 0;
   let lastSyncTs = 0;
@@ -91,8 +91,9 @@
 
   const resolvePendingSleep = () => {
     if (!pendingSleep) return;
-    const { resolve, fallbackTimer } = pendingSleep;
+    const { resolve, fallbackTimer, watchdogInterval } = pendingSleep;
     if (fallbackTimer) clearTimeout(fallbackTimer);
+    if (watchdogInterval) clearInterval(watchdogInterval);
     pendingSleep = null;
     resolve();
   };
@@ -144,6 +145,7 @@
                 } catch (_) {}
               }
               // 포트 재연결 불가 시 Date.now 기반 로컬 폴백
+              if (pendingSleep.fallbackTimer) clearTimeout(pendingSleep.fallbackTimer);
               pendingSleep.fallbackTimer = setTimeout(resolvePendingSleep, rem);
             }, 150);
           }
@@ -240,13 +242,23 @@
     return headers;
   };
 
-  // 비활성 탭 타이머 쓰로틀링 우회: Service Worker(background.js)에서 타이머 구동
+  // 비활성 탭 타이머 쓰로틀링 우회: Service Worker(background.js)에서 타이머 구동 + 로컬 워치독 이중 안전망
   const interruptibleSleep = (ms) => new Promise((resolve) => {
     if (!isRunning || ms <= 0) return resolve();
 
     const id = ++sleepSeq;
     const deadline = Date.now() + ms;
-    pendingSleep = { id, deadline, resolve, fallbackTimer: null };
+    const watchdogInterval = setInterval(() => {
+      if (!pendingSleep || pendingSleep.id !== id) {
+        clearInterval(watchdogInterval);
+        return;
+      }
+      if (!isRunning || Date.now() >= deadline) {
+        resolvePendingSleep();
+      }
+    }, 1000);
+
+    pendingSleep = { id, deadline, resolve, fallbackTimer: null, watchdogInterval };
 
     const port = ensurePort();
     if (port) {
@@ -270,23 +282,35 @@
     }, ms);
   });
 
-  const fetchWithTimeout = async (url, options, timeoutMs = 30000) => {
+  // 헤더 수신뿐 아니라 응답 본문(res.text) 읽기까지 전체 타임아웃으로 보호
+  const fetchWithBodyTimeout = async (url, options, timeoutMs = 30000) => {
     const controller = new AbortController();
     activeFetchController = controller;
     let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
+    let timer = null;
+
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        try { controller.abort(); } catch (_) {}
+        reject(new Error(`요청 타임아웃 (${Math.round(timeoutMs / 1000)}초)`));
+      }, timeoutMs);
+    });
+
     try {
-      return await fetch(url, { ...options, signal: controller.signal });
+      const res = await Promise.race([
+        fetch(url, { ...options, signal: controller.signal }),
+        timeoutPromise
+      ]);
+      const text = await Promise.race([res.text(), timeoutPromise]);
+      return { res, text };
     } catch (err) {
       if (timedOut) {
         throw new Error(`요청 타임아웃 (${Math.round(timeoutMs / 1000)}초)`);
       }
       throw err;
     } finally {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       if (activeFetchController === controller) {
         activeFetchController = null;
       }
@@ -509,12 +533,13 @@
     const url = `https://x.com/i/api/graphql/${queryId}/${op}?variables=${encodeURIComponent(JSON.stringify(variables))}&features=${encodeURIComponent(JSON.stringify(FEATURES))}&fieldToggles=${encodeURIComponent(JSON.stringify(FIELD_TOGGLES))}`;
 
     let res;
+    let text;
     try {
-      res = await fetchWithTimeout(url, {
+      ({ res, text } = await fetchWithBodyTimeout(url, {
         method: "GET",
         headers: getHeaders(cfg),
         credentials: "include"
-      });
+      }));
     } catch (err) {
       if (!isRunning) return null;
       if (retry < 3) {
@@ -549,7 +574,19 @@
       throw new Error(`${op} 조회 실패 (HTTP ${res.status})`);
     }
 
-    const json = await res.json();
+    let json;
+    try {
+      json = JSON.parse(text);
+    } catch (err) {
+      if (retry < 3) {
+        log(`[응답 파싱 오류] ${op} JSON 파싱 실패(${err.message}). 5초 후 재시도 (${retry + 1}/3)...`);
+        await interruptibleSleep(5000);
+        if (!isRunning) return null;
+        return fetchTimelinePage(op, userId, cursor, cfg, retry + 1);
+      }
+      throw new Error(`${op} 응답 JSON 파싱 실패: ${err.message}`);
+    }
+
     const gqlErr = parseGraphqlErrors(json);
     if (gqlErr) {
       if (gqlErr.isRateLimit && retry < 3) {
@@ -580,13 +617,14 @@
       : { variables: { tweet_id: t.id, dark_request: false }, queryId: deleteQid };
 
     let res;
+    let text;
     try {
-      res = await fetchWithTimeout(endpoint, {
+      ({ res, text } = await fetchWithBodyTimeout(endpoint, {
         method: "POST",
         headers: getHeaders(cfg),
         credentials: "include",
         body: JSON.stringify(body)
-      });
+      }));
     } catch (err) {
       if (!isRunning) return { aborted: true };
       if (retry < 3) {
@@ -621,7 +659,19 @@
       throw new Error(`${useDeleteRetweet ? "DeleteRetweet" : "DeleteTweet"} 실패 (HTTP ${res.status})`);
     }
 
-    const json = await res.json();
+    let json;
+    try {
+      json = JSON.parse(text);
+    } catch (err) {
+      if (retry < 3) {
+        log(`[응답 파싱 오류] 삭제 JSON 파싱 실패(${err.message}). 5초 후 재시도 (${retry + 1}/3)...`);
+        await interruptibleSleep(5000);
+        if (!isRunning) return { aborted: true };
+        return deleteItem(t, cfg, retry + 1);
+      }
+      throw new Error(`삭제 응답 JSON 파싱 실패: ${err.message}`);
+    }
+
     const gqlErr = parseGraphqlErrors(json);
     if (gqlErr) {
       if (gqlErr.isNotFound) {
