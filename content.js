@@ -48,6 +48,13 @@
 
   const FIELD_TOGGLES = { withPayments: false, withArticlePlainText: false };
 
+  const TIMELINE_OPS = new Set([
+    "UserOriginalsTimeline",
+    "UserTweetsAndReplies",
+    "UserRepliesTimeline",
+    "UserRepostsTimeline"
+  ]);
+
   let isRunning = false;
   let logs = [];
   let stats = { scanned: 0, matched: 0, deleted: 0, skipped: 0 };
@@ -55,7 +62,8 @@
 
   // Service Worker 장기 포트 & 백그라운드 타이머 브리지
   let workerPort = null;
-  let pendingSleep = null; // { id, deadline, resolve, fallbackTimer }
+  let pendingSleep = null; // { id, deadline, resolve, fallbackTimer, watchdogInterval }
+  let activeFetchController = null;
   let sleepSeq = 0;
   let lastSyncTs = 0;
   let syncTimer = null;
@@ -83,8 +91,9 @@
 
   const resolvePendingSleep = () => {
     if (!pendingSleep) return;
-    const { resolve, fallbackTimer } = pendingSleep;
+    const { resolve, fallbackTimer, watchdogInterval } = pendingSleep;
     if (fallbackTimer) clearTimeout(fallbackTimer);
+    if (watchdogInterval) clearInterval(watchdogInterval);
     pendingSleep = null;
     resolve();
   };
@@ -136,6 +145,7 @@
                 } catch (_) {}
               }
               // 포트 재연결 불가 시 Date.now 기반 로컬 폴백
+              if (pendingSleep.fallbackTimer) clearTimeout(pendingSleep.fallbackTimer);
               pendingSleep.fallbackTimer = setTimeout(resolvePendingSleep, rem);
             }, 150);
           }
@@ -232,18 +242,34 @@
     return headers;
   };
 
-  // 비활성 탭 타이머 쓰로틀링 우회: Service Worker(background.js)에서 타이머 구동
+  // 비활성 탭 타이머 쓰로틀링 우회: Service Worker(background.js)에서 타이머 구동 + 로컬 워치독 이중 안전망
   const interruptibleSleep = (ms) => new Promise((resolve) => {
     if (!isRunning || ms <= 0) return resolve();
 
     const id = ++sleepSeq;
     const deadline = Date.now() + ms;
-    pendingSleep = { id, deadline, resolve, fallbackTimer: null };
+    const watchdogInterval = setInterval(() => {
+      if (!pendingSleep || pendingSleep.id !== id) {
+        clearInterval(watchdogInterval);
+        return;
+      }
+      if (!isRunning || Date.now() >= deadline) {
+        resolvePendingSleep();
+      }
+    }, 1000);
+
+    pendingSleep = { id, deadline, resolve, fallbackTimer: null, watchdogInterval };
 
     const port = ensurePort();
     if (port) {
       try {
         port.postMessage({ type: "SLEEP", id, ms });
+        // SW 종료/메시지 유실 시 무한 대기 방지용 로컬 안전망 타이머
+        pendingSleep.fallbackTimer = setTimeout(() => {
+          if (pendingSleep && pendingSleep.id === id) {
+            resolvePendingSleep();
+          }
+        }, ms + 5000);
         return;
       } catch (_) {}
     }
@@ -255,6 +281,41 @@
       }
     }, ms);
   });
+
+  // 헤더 수신뿐 아니라 응답 본문(res.text) 읽기까지 전체 타임아웃으로 보호
+  const fetchWithBodyTimeout = async (url, options, timeoutMs = 30000) => {
+    const controller = new AbortController();
+    activeFetchController = controller;
+    let timedOut = false;
+    let timer = null;
+
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        try { controller.abort(); } catch (_) {}
+        reject(new Error(`요청 타임아웃 (${Math.round(timeoutMs / 1000)}초)`));
+      }, timeoutMs);
+    });
+
+    try {
+      const res = await Promise.race([
+        fetch(url, { ...options, signal: controller.signal }),
+        timeoutPromise
+      ]);
+      const text = await Promise.race([res.text(), timeoutPromise]);
+      return { res, text };
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(`요청 타임아웃 (${Math.round(timeoutMs / 1000)}초)`);
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (activeFetchController === controller) {
+        activeFetchController = null;
+      }
+    }
+  };
 
   const jitterSleep = (baseMs, maxJitterMs = 2000) => {
     const total = baseMs + Math.floor(Math.random() * maxJitterMs);
@@ -290,6 +351,103 @@
     return { code, msg, isRateLimit, isNotFound };
   };
 
+  const getQueryIdForOp = (op, cfg) => {
+    if (detectedQueryIds[op]) return detectedQueryIds[op];
+    switch (op) {
+      case "UserOriginalsTimeline":
+        return cfg?.originalsQueryId || "";
+      case "UserTweetsAndReplies":
+        return cfg?.tweetsAndRepliesQueryId || "";
+      case "UserRepliesTimeline":
+        return cfg?.repliesQueryId || "";
+      case "UserRepostsTimeline":
+        return cfg?.repostsQueryId || "";
+      default:
+        return "";
+    }
+  };
+
+  const resolveTimelineOperation = (cfg) => {
+    const explicit = cfg?.timelineEndpoint;
+    if (explicit && explicit !== "auto" && TIMELINE_OPS.has(explicit)) {
+      return explicit;
+    }
+
+    const types = cfg?.types || {};
+    const wantTweet = Boolean(types.tweet);
+    const wantReply = Boolean(types.reply);
+    const wantQuote = Boolean(types.quote);
+    const wantRetweet = Boolean(types.retweet);
+
+    // 답글만 단독 선택
+    if (wantReply && !wantTweet && !wantQuote && !wantRetweet) {
+      return getQueryIdForOp("UserRepliesTimeline", cfg)
+        ? "UserRepliesTimeline"
+        : "UserTweetsAndReplies";
+    }
+    // 리트윗만 단독 선택 (전용 Query ID가 있을 때만 UserRepostsTimeline 사용)
+    if (wantRetweet && !wantTweet && !wantQuote && !wantReply) {
+      return getQueryIdForOp("UserRepostsTimeline", cfg)
+        ? "UserRepostsTimeline"
+        : "UserTweetsAndReplies";
+    }
+    // 일반 트윗 및/또는 인용만 선택 (답글·리트윗 미포함)
+    if (!wantReply && !wantRetweet && (wantTweet || wantQuote)) {
+      return "UserOriginalsTimeline";
+    }
+    // 그 외 혼합 선택 (예: 일반+답글, 일반+RT 등)
+    return "UserTweetsAndReplies";
+  };
+
+  const buildTimelineVariables = (op, userId, cursor) => {
+    const base = {
+      userId,
+      count: 40,
+      includePromotedContent: false,
+      withVoice: true,
+      ...(cursor ? { cursor } : {})
+    };
+
+    if (op === "UserOriginalsTimeline" || op === "UserRepostsTimeline") {
+      return {
+        ...base,
+        withQuickPromoteEligibilityTweetFields: true
+      };
+    }
+    if (op === "UserTweetsAndReplies") {
+      return {
+        ...base,
+        withCommunity: true,
+        withQuickPromoteEligibilityTweetFields: true
+      };
+    }
+    // UserRepliesTimeline
+    return {
+      ...base,
+      withCommunity: true
+    };
+  };
+
+  const extractTimelineInstructions = (json) => {
+    const userResult = json?.data?.user?.result;
+    return (
+      userResult?.timeline?.timeline?.instructions ||
+      userResult?.timeline_v2?.timeline?.instructions ||
+      []
+    );
+  };
+
+  const extractBottomCursor = (instructions, entries) => {
+    const fromEntries = entries.find((e) => e.content?.cursorType === "Bottom")?.content?.value;
+    if (fromEntries) return fromEntries;
+    for (const inst of instructions) {
+      if (inst?.type === "TimelineReplaceEntry" && inst?.entry?.content?.cursorType === "Bottom") {
+        if (inst.entry.content.value) return inst.entry.content.value;
+      }
+    }
+    return null;
+  };
+
   const extractMyTweets = (entries, userId) => {
     const items = [];
     const inspect = (itemContent) => {
@@ -297,8 +455,14 @@
       const legacy = result?.legacy || result?.tweet?.legacy;
       if (!legacy || legacy.user_id_str !== userId) return;
 
+      const fullText = legacy.full_text || "";
       const isRetweet = Boolean(legacy.retweeted_status_result);
-      const isReply = !isRetweet && Boolean(legacy.in_reply_to_status_id_str);
+      const isReply = !isRetweet && Boolean(
+        legacy.in_reply_to_status_id_str ||
+        legacy.in_reply_to_user_id_str ||
+        legacy.in_reply_to_screen_name ||
+        /^@\w+/.test(fullText.trim())
+      );
       const isQuote = !isRetweet && Boolean(legacy.is_quote_status);
       const hasMedia = Boolean(
         legacy.extended_entities?.media?.length || legacy.entities?.media?.length
@@ -308,7 +472,7 @@
         id: legacy.id_str,
         sourceTweetId: legacy.retweeted_status_result?.result?.rest_id || null,
         createdAt: new Date(legacy.created_at),
-        text: legacy.full_text || "",
+        text: fullText,
         likes: Number(legacy.favorite_count) || 0,
         rts: Number(legacy.retweet_count) || 0,
         isRetweet,
@@ -331,83 +495,111 @@
     return items;
   };
 
-  const matchesFilter = (t, cfg) => {
-    if (cfg.dateFrom && t.createdAt < new Date(`${cfg.dateFrom}T00:00:00`)) return false;
-    if (cfg.dateTo && t.createdAt > new Date(`${cfg.dateTo}T23:59:59.999`)) return false;
+  const getRejectReason = (t, cfg) => {
+    if (cfg.dateFrom && t.createdAt < new Date(`${cfg.dateFrom}T00:00:00`)) return "date";
+    if (cfg.dateTo && t.createdAt > new Date(`${cfg.dateTo}T23:59:59.999`)) return "date";
 
     const typeMatch =
       (cfg.types.retweet && t.isRetweet) ||
       (cfg.types.reply && t.isReply) ||
       (cfg.types.quote && t.isQuote) ||
       (cfg.types.tweet && t.isNormal);
-    if (!typeMatch) return false;
+    if (!typeMatch) return "type";
 
-    if (cfg.mediaFilter === "only" && !t.hasMedia) return false;
-    if (cfg.mediaFilter === "exclude" && t.hasMedia) return false;
+    if (cfg.mediaFilter === "only" && !t.hasMedia) return "media";
+    if (cfg.mediaFilter === "exclude" && t.hasMedia) return "media";
 
     const lowerText = t.text.toLowerCase();
     if (cfg.includeKeywords.length > 0) {
-      if (!cfg.includeKeywords.some((kw) => lowerText.includes(kw.toLowerCase()))) return false;
+      if (!cfg.includeKeywords.some((kw) => lowerText.includes(kw.toLowerCase()))) return "keyword";
     }
     if (cfg.excludeKeywords.length > 0) {
-      if (cfg.excludeKeywords.some((kw) => lowerText.includes(kw.toLowerCase()))) return false;
+      if (cfg.excludeKeywords.some((kw) => lowerText.includes(kw.toLowerCase()))) return "keyword";
     }
 
-    if (cfg.protectLikes > 0 && t.likes >= cfg.protectLikes) return false;
-    if (cfg.protectRts > 0 && t.rts >= cfg.protectRts) return false;
+    if (cfg.protectLikes > 0 && t.likes >= cfg.protectLikes) return "protect";
+    if (cfg.protectRts > 0 && t.rts >= cfg.protectRts) return "protect";
 
-    return true;
+    return null;
   };
 
-  const fetchTimelinePage = async (userId, cursor, cfg, retry = 0) => {
-    const queryId = detectedQueryIds.UserRepliesTimeline || cfg.repliesQueryId;
-    const variables = {
-      userId,
-      count: 40,
-      includePromotedContent: false,
-      withCommunity: true,
-      withVoice: true,
-      ...(cursor ? { cursor } : {})
-    };
+  const fetchTimelinePage = async (op, userId, cursor, cfg, retry = 0) => {
+    const queryId = getQueryIdForOp(op, cfg);
+    if (!queryId) {
+      throw new Error(`${op} Query ID가 비어 있습니다. x.com 프로필 탭을 열어 자동 감지하거나 고급 설정에 입력하세요.`);
+    }
 
-    const url = `https://x.com/i/api/graphql/${queryId}/UserRepliesTimeline?variables=${encodeURIComponent(JSON.stringify(variables))}&features=${encodeURIComponent(JSON.stringify(FEATURES))}&fieldToggles=${encodeURIComponent(JSON.stringify(FIELD_TOGGLES))}`;
+    const variables = buildTimelineVariables(op, userId, cursor);
+    const url = `https://x.com/i/api/graphql/${queryId}/${op}?variables=${encodeURIComponent(JSON.stringify(variables))}&features=${encodeURIComponent(JSON.stringify(FEATURES))}&fieldToggles=${encodeURIComponent(JSON.stringify(FIELD_TOGGLES))}`;
 
-    const res = await fetch(url, {
-      method: "GET",
-      headers: getHeaders(cfg),
-      credentials: "include"
-    });
+    let res;
+    let text;
+    try {
+      ({ res, text } = await fetchWithBodyTimeout(url, {
+        method: "GET",
+        headers: getHeaders(cfg),
+        credentials: "include"
+      }));
+    } catch (err) {
+      if (!isRunning) return null;
+      if (retry < 3) {
+        log(`[네트워크/타임아웃] ${op} 조회 오류(${err.message}). 5초 후 재시도 (${retry + 1}/3)...`);
+        await interruptibleSleep(5000);
+        if (!isRunning) return null;
+        return fetchTimelinePage(op, userId, cursor, cfg, retry + 1);
+      }
+      throw new Error(`${op} 네트워크/타임아웃 재시도 한도(3회) 초과: ${err.message}`);
+    }
 
     if (res.status === 429) {
-      if (retry >= 3) throw new Error("타임라인 429 재시도 한도(3회) 초과");
+      if (retry >= 3) throw new Error(`${op} 429 재시도 한도(3회) 초과`);
       const waitMs = calcResetWaitMs(res);
-      log(`[429] 타임라인 제한. ${Math.ceil(waitMs / 1000)}초 대기 후 재시도 (${retry + 1}/3)...`);
+      log(`[429] ${op} 제한. ${Math.ceil(waitMs / 1000)}초 대기 후 재시도 (${retry + 1}/3)...`);
       await interruptibleSleep(waitMs);
       if (!isRunning) return null;
-      return fetchTimelinePage(userId, cursor, cfg, retry + 1);
+      return fetchTimelinePage(op, userId, cursor, cfg, retry + 1);
+    }
+
+    if (res.status >= 500 && retry < 3) {
+      log(`[HTTP ${res.status}] ${op} 일시 오류. 5초 후 재시도 (${retry + 1}/3)...`);
+      await interruptibleSleep(5000);
+      if (!isRunning) return null;
+      return fetchTimelinePage(op, userId, cursor, cfg, retry + 1);
     }
 
     if (res.status === 403 || res.status === 404) {
-      throw new Error(`타임라인 HTTP ${res.status}: Query ID 만료 또는 x-client-transaction-id 필요`);
+      throw new Error(`${op} HTTP ${res.status}: Query ID 만료 또는 x-client-transaction-id 필요`);
     }
     if (!res.ok) {
-      throw new Error(`타임라인 조회 실패 (HTTP ${res.status})`);
+      throw new Error(`${op} 조회 실패 (HTTP ${res.status})`);
     }
 
-    const json = await res.json();
+    let json;
+    try {
+      json = JSON.parse(text);
+    } catch (err) {
+      if (retry < 3) {
+        log(`[응답 파싱 오류] ${op} JSON 파싱 실패(${err.message}). 5초 후 재시도 (${retry + 1}/3)...`);
+        await interruptibleSleep(5000);
+        if (!isRunning) return null;
+        return fetchTimelinePage(op, userId, cursor, cfg, retry + 1);
+      }
+      throw new Error(`${op} 응답 JSON 파싱 실패: ${err.message}`);
+    }
+
     const gqlErr = parseGraphqlErrors(json);
     if (gqlErr) {
       if (gqlErr.isRateLimit && retry < 3) {
         const waitMs = calcResetWaitMs(res);
-        log(`[GQL RateLimit] 타임라인 제한(${gqlErr.code}). ${Math.ceil(waitMs / 1000)}초 대기...`);
+        log(`[GQL RateLimit] ${op} 제한(${gqlErr.code}). ${Math.ceil(waitMs / 1000)}초 대기...`);
         await interruptibleSleep(waitMs);
         if (!isRunning) return null;
-        return fetchTimelinePage(userId, cursor, cfg, retry + 1);
+        return fetchTimelinePage(op, userId, cursor, cfg, retry + 1);
       }
-      throw new Error(`타임라인 GraphQL 오류(${gqlErr.code}): ${gqlErr.msg}`);
+      throw new Error(`${op} GraphQL 오류(${gqlErr.code}): ${gqlErr.msg}`);
     }
 
-    await checkRateLimitHeaders(res, "Timeline");
+    await checkRateLimitHeaders(res, op);
     return json;
   };
 
@@ -424,18 +616,38 @@
       ? { variables: { source_tweet_id: t.sourceTweetId || t.id, dark_request: false }, queryId: deleteRtQid }
       : { variables: { tweet_id: t.id, dark_request: false }, queryId: deleteQid };
 
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: getHeaders(cfg),
-      credentials: "include",
-      body: JSON.stringify(body)
-    });
+    let res;
+    let text;
+    try {
+      ({ res, text } = await fetchWithBodyTimeout(endpoint, {
+        method: "POST",
+        headers: getHeaders(cfg),
+        credentials: "include",
+        body: JSON.stringify(body)
+      }));
+    } catch (err) {
+      if (!isRunning) return { aborted: true };
+      if (retry < 3) {
+        log(`[네트워크/타임아웃] 삭제 요청 오류(${err.message}). 5초 후 재시도 (${retry + 1}/3)...`);
+        await interruptibleSleep(5000);
+        if (!isRunning) return { aborted: true };
+        return deleteItem(t, cfg, retry + 1);
+      }
+      throw new Error(`삭제 네트워크/타임아웃 재시도 한도(3회) 초과: ${err.message}`);
+    }
 
     if (res.status === 429) {
       if (retry >= 3) throw new Error("삭제 429 재시도 한도(3회) 초과");
       const waitMs = calcResetWaitMs(res);
       log(`[429] 삭제 제한 감지. ${Math.ceil(waitMs / 1000)}초 대기 후 재시도 (${retry + 1}/3)...`);
       await interruptibleSleep(waitMs);
+      if (!isRunning) return { aborted: true };
+      return deleteItem(t, cfg, retry + 1);
+    }
+
+    if (res.status >= 500 && retry < 3) {
+      log(`[HTTP ${res.status}] 삭제 일시 오류. 5초 후 재시도 (${retry + 1}/3)...`);
+      await interruptibleSleep(5000);
       if (!isRunning) return { aborted: true };
       return deleteItem(t, cfg, retry + 1);
     }
@@ -447,7 +659,19 @@
       throw new Error(`${useDeleteRetweet ? "DeleteRetweet" : "DeleteTweet"} 실패 (HTTP ${res.status})`);
     }
 
-    const json = await res.json();
+    let json;
+    try {
+      json = JSON.parse(text);
+    } catch (err) {
+      if (retry < 3) {
+        log(`[응답 파싱 오류] 삭제 JSON 파싱 실패(${err.message}). 5초 후 재시도 (${retry + 1}/3)...`);
+        await interruptibleSleep(5000);
+        if (!isRunning) return { aborted: true };
+        return deleteItem(t, cfg, retry + 1);
+      }
+      throw new Error(`삭제 응답 JSON 파싱 실패: ${err.message}`);
+    }
+
     const gqlErr = parseGraphqlErrors(json);
     if (gqlErr) {
       if (gqlErr.isNotFound) {
@@ -467,20 +691,36 @@
     return { deleted: true };
   };
 
-  const loadProgress = async (resume) => {
-    if (!resume) return { processedSet: new Set(), lastCursor: null };
+  const loadProgress = async (resume, op = null) => {
+    if (!resume) return { processedSet: new Set(), cursorsByOp: {}, lastCursor: null };
     const { progressState } = await chrome.storage.local.get("progressState");
+    const cursorsByOp = { ...(progressState?.cursorsByOp || {}) };
+    // 기존 단일 lastCursor는 UserRepliesTimeline 전용이었으므로 호환 마이그레이션
+    if (progressState?.lastCursor && !cursorsByOp.UserRepliesTimeline) {
+      cursorsByOp.UserRepliesTimeline = progressState.lastCursor;
+    }
     return {
       processedSet: new Set(progressState?.processedIds || []),
-      lastCursor: progressState?.lastCursor || null
+      cursorsByOp,
+      lastCursor: op ? (cursorsByOp[op] || null) : null
     };
   };
 
-  const saveProgress = async (processedSet, lastCursor) => {
+  const saveProgress = async (processedSet, cursorsByOp, op = null, cursor = null) => {
+    const nextCursors = { ...(cursorsByOp || {}) };
+    if (op) {
+      if (cursor) {
+        nextCursors[op] = cursor;
+      } else {
+        delete nextCursors[op];
+      }
+    }
     await chrome.storage.local.set({
       progressState: {
         processedIds: Array.from(processedSet),
-        lastCursor,
+        cursorsByOp: nextCursors,
+        lastCursor: op ? (cursor || null) : null,
+        lastOp: op || null,
         updatedAt: Date.now()
       }
     });
@@ -495,18 +735,25 @@
     }
   };
 
-  const runTimelineMode = async (cfg, processedSet, startCursor) => {
+  const runTimelineMode = async (cfg, processedSet, cursorsByOp, op, startCursor) => {
     const userId = resolveUserId(cfg.userId);
     let cursor = startCursor;
+    let pageNum = 0;
     const seenInRun = new Set();
 
-    log(`타임라인 모드 시작 (UserID: ${userId}, DRY_RUN: ${cfg.dryRun}, 이어하기 커서: ${cursor ? "있음" : "처음부터"})`);
+    log(`타임라인 모드 시작 (API: ${op}, UserID: ${userId}, DRY_RUN: ${cfg.dryRun}, 이어하기 커서: ${cursor ? "있음" : "처음부터"})`);
 
     while (isRunning) {
-      const json = await fetchTimelinePage(userId, cursor, cfg);
+      const json = await fetchTimelinePage(op, userId, cursor, cfg);
       if (!json || !isRunning) break;
 
-      const instructions = json?.data?.user?.result?.timeline?.timeline?.instructions || [];
+      pageNum++;
+      const rejectCounts = { date: 0, type: 0, media: 0, keyword: 0, protect: 0 };
+      const typeBreakdown = { normal: 0, rt: 0, quote: 0, atStart: 0 };
+      let minTs = Infinity;
+      let maxTs = -Infinity;
+
+      const instructions = extractTimelineInstructions(json);
       const addEntries = instructions.find((i) => i.type === "TimelineAddEntries");
       const isTerminated = instructions.some((i) => i.type === "TimelineTerminateTimeline");
       const entries = addEntries?.entries || [];
@@ -519,12 +766,28 @@
         seenInRun.add(t.id);
         stats.scanned++;
 
+        const ts = t.createdAt.getTime();
+        if (Number.isFinite(ts)) {
+          if (ts < minTs) minTs = ts;
+          if (ts > maxTs) maxTs = ts;
+        }
+
         if (processedSet.has(t.id)) {
           stats.skipped++;
           continue;
         }
 
-        if (!matchesFilter(t, cfg)) continue;
+        const rejectReason = getRejectReason(t, cfg);
+        if (rejectReason) {
+          rejectCounts[rejectReason]++;
+          if (rejectReason === "type") {
+            if (t.isRetweet) typeBreakdown.rt++;
+            else if (t.isQuote) typeBreakdown.quote++;
+            else typeBreakdown.normal++;
+            if (!t.isRetweet && /^@\w+/.test(t.text.trim())) typeBreakdown.atStart++;
+          }
+          continue;
+        }
         stats.matched++;
 
         if (cfg.dryRun) {
@@ -543,21 +806,34 @@
           }
 
           if (stats.deleted % 5 === 0) {
-            await saveProgress(processedSet, cursor);
+            await saveProgress(processedSet, cursorsByOp, op, cursor);
           }
           await applyPacing(stats.deleted, cfg);
         }
       }
 
+      const rangeStr = Number.isFinite(minTs)
+        ? `${new Date(minTs).toISOString().slice(0, 10)}~${new Date(maxTs).toISOString().slice(0, 10)}`
+        : "-";
+      log(
+        `[페이지 #${pageNum}] 구간:${rangeStr} | 본인:${tweets.length} | 탈락(기간:${rejectCounts.date}, 유형:${rejectCounts.type}[일반:${typeBreakdown.normal}/RT:${typeBreakdown.rt}/인용:${typeBreakdown.quote}/@시작:${typeBreakdown.atStart}], 미디어:${rejectCounts.media}, 키워드:${rejectCounts.keyword}, 보호:${rejectCounts.protect})`
+      );
+
       pushStateToBg(false);
 
-      const bottom = entries.find((e) => e.content?.cursorType === "Bottom")?.content?.value;
+      const bottom = extractBottomCursor(instructions, entries);
+      const nextCursor = isRunning ? (bottom || cursor) : cursor;
+      if (nextCursor) {
+        cursorsByOp[op] = nextCursor;
+      }
       if (!cfg.dryRun) {
-        await saveProgress(processedSet, bottom || cursor);
+        await saveProgress(processedSet, cursorsByOp, op, nextCursor);
       }
 
+      if (!isRunning) break;
+
       if (isTerminated || !bottom || bottom === cursor) {
-        log("타임라인 API 조회 한계/끝 도달 (과거 데이터는 아카이브 모드를 사용하세요).");
+        log(`${op} 조회 한계/끝 도달 (과거 데이터는 아카이브 모드를 사용하세요).`);
         break;
       }
 
@@ -566,7 +842,7 @@
     }
   };
 
-  const runArchiveMode = async (cfg, processedSet) => {
+  const runArchiveMode = async (cfg, processedSet, cursorsByOp) => {
     const { archiveQueue, archiveTotal } = await chrome.storage.local.get([
       "archiveQueue",
       "archiveTotal"
@@ -615,14 +891,14 @@
         }
 
         if ((stats.deleted + stats.skipped) % 5 === 0) {
-          await saveProgress(processedSet, null);
+          await saveProgress(processedSet, cursorsByOp);
         }
         await applyPacing(stats.deleted, cfg);
       }
     }
 
     if (!cfg.dryRun) {
-      await saveProgress(processedSet, null);
+      await saveProgress(processedSet, cursorsByOp);
     }
   };
 
@@ -634,11 +910,21 @@
     pushStateToBg(true);
 
     try {
-      const { processedSet, lastCursor } = await loadProgress(cfg.resumeProgress);
+      // storage에 저장된 최신 자동 감지 Query ID 동기화
+      try {
+        const stored = (await chrome.storage.local.get("detectedQueryIds")).detectedQueryIds;
+        if (stored && typeof stored === "object") {
+          Object.assign(detectedQueryIds, stored);
+        }
+      } catch (_) {}
+
       if (cfg.mode === "archive") {
-        await runArchiveMode(cfg, processedSet);
+        const { processedSet, cursorsByOp } = await loadProgress(cfg.resumeProgress, null);
+        await runArchiveMode(cfg, processedSet, cursorsByOp);
       } else {
-        await runTimelineMode(cfg, processedSet, lastCursor);
+        const op = resolveTimelineOperation(cfg);
+        const { processedSet, cursorsByOp, lastCursor } = await loadProgress(cfg.resumeProgress, op);
+        await runTimelineMode(cfg, processedSet, cursorsByOp, op, lastCursor);
       }
     } catch (err) {
       log(`오류 중단: ${err.message}`);
@@ -660,6 +946,9 @@
       sendResponse({ ok: true });
     } else if (msg.action === "STOP") {
       isRunning = false;
+      if (activeFetchController) {
+        try { activeFetchController.abort(); } catch (_) {}
+      }
       resolvePendingSleep();
       log("사용자 중단 요청됨.");
       sendResponse({ ok: true });

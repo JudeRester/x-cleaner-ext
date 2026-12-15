@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <style>
     * { box-sizing: border-box; }
-    body { width: 380px; font-family: system-ui, -apple-system, sans-serif; font-size: 12px; margin: 12px; color: #111; }
+    body { width: 390px; font-family: system-ui, -apple-system, sans-serif; font-size: 12px; margin: 12px; color: #111; }
     h3 { margin: 0 0 6px; font-size: 14px; border-bottom: 1px solid #ddd; padding-bottom: 5px; display: flex; justify-content: space-between; align-items: center; }
     .badge { font-size: 10px; padding: 2px 7px; border-radius: 10px; background: #eee; color: #333; font-weight: 600; }
     .badge.running { background: #1d9bf0; color: #fff; }
@@ -26,6 +26,13 @@
     input[type="file"] { font-size: 11px; }
     .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
     .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+    .endpoint-box { background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 4px; padding: 6px 8px; }
+    .endpoint-box.warn { background: #fffbeb; border-color: #fde68a; }
+    .endpoint-hint { font-size: 11px; color: #0369a1; margin-top: 3px; line-height: 1.35; }
+    .endpoint-box.warn .endpoint-hint { color: #b45309; }
+    .qid-label { display: flex; justify-content: space-between; align-items: center; margin-top: 4px; }
+    .qid-tag { font-size: 10px; font-weight: 600; padding: 1px 5px; border-radius: 3px; background: #e5e7eb; color: #4b5563; }
+    .qid-tag.detected { background: #dcfce7; color: #166534; }
     .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-bottom: 8px; text-align: center; }
     .stat-box { background: #f3f4f6; border: 1px solid #e5e7eb; border-radius: 4px; padding: 4px 2px; }
     .stat-box .num { font-size: 13px; font-weight: 700; color: #111; }
@@ -78,6 +85,18 @@
         <label><input type="checkbox" id="typeQuote" /> 인용</label>
         <label><input type="checkbox" id="typeRetweet" /> 리트윗</label>
       </div>
+    </div>
+
+    <div id="endpointRow" class="row endpoint-box">
+      <label for="timelineEndpoint">조회 API 엔드포인트</label>
+      <select id="timelineEndpoint">
+        <option value="auto">자동 선택 (삭제 대상 유형에 맞춤)</option>
+        <option value="UserOriginalsTimeline">UserOriginalsTimeline (일반 트윗 · 인용)</option>
+        <option value="UserTweetsAndReplies">UserTweetsAndReplies (트윗 + 답글 통합)</option>
+        <option value="UserRepliesTimeline">UserRepliesTimeline (답글 전용)</option>
+        <option value="UserRepostsTimeline">UserRepostsTimeline (리트윗 전용)</option>
+      </select>
+      <div id="endpointHint" class="endpoint-hint">적용 예정 API 계산 중...</div>
     </div>
 
     <div class="row">
@@ -137,16 +156,47 @@
     <summary>고급 설정 (User ID / Query ID / Transaction ID)</summary>
     <div class="row" style="margin-top:6px;">
       <label>User ID (비우면 twid 쿠키에서 자동 추출)</label>
-      <input type="text" id="userId" placeholder="예: 257089500" />
-      <label>UserRepliesTimeline Query ID</label>
+      <input type="text" id="userId" placeholder="숫자 User ID 입력" />
+
+      <div class="qid-label">
+        <label for="originalsQueryId">UserOriginalsTimeline Query ID (일반/인용)</label>
+        <span id="tagOriginals" class="qid-tag">기본값</span>
+      </div>
+      <input type="text" id="originalsQueryId" value="Rf7jALCjMzGchW8lPvEIEw" />
+
+      <div class="qid-label">
+        <label for="tweetsAndRepliesQueryId">UserTweetsAndReplies Query ID (통합)</label>
+        <span id="tagTweetsAndReplies" class="qid-tag">기본값</span>
+      </div>
+      <input type="text" id="tweetsAndRepliesQueryId" value="aQXjvQsOTuExO1EsFvyIaQ" />
+
+      <div class="qid-label">
+        <label for="repliesQueryId">UserRepliesTimeline Query ID (답글 전용)</label>
+        <span id="tagReplies" class="qid-tag">기본값</span>
+      </div>
       <input type="text" id="repliesQueryId" value="wx8Axy-IrFCQnwCuW2NuRA" />
-      <label>DeleteTweet Query ID</label>
+
+      <div class="qid-label">
+        <label for="repostsQueryId">UserRepostsTimeline Query ID (리트윗 전용, 선택)</label>
+        <span id="tagReposts" class="qid-tag">미감지</span>
+      </div>
+      <input type="text" id="repostsQueryId" placeholder="비우면 UserTweetsAndReplies 폴백" />
+
+      <div class="qid-label">
+        <label for="deleteQueryId">DeleteTweet Query ID</label>
+        <span id="tagDelete" class="qid-tag">기본값</span>
+      </div>
       <input type="text" id="deleteQueryId" value="nxpZCY2K-I6QoFHAHeojFQ" />
-      <label>DeleteRetweet Query ID (타임라인 모드 RT 취소 시 선택)</label>
+
+      <div class="qid-label">
+        <label for="deleteRtQueryId">DeleteRetweet Query ID (선택)</label>
+        <span id="tagDeleteRt" class="qid-tag">미감지</span>
+      </div>
       <input type="text" id="deleteRtQueryId" placeholder="비우면 DeleteTweet 폴백 시도" />
-      <label>x-client-transaction-id (선택, 403/404 폴백용)</label>
+
+      <label style="margin-top:4px;">x-client-transaction-id (선택, 403/404 폴백용)</label>
       <input type="text" id="txId" placeholder="평소에는 비워두세요" />
-      <div id="hookStatus" class="hint">Query ID 자동 감지 대기 중 (x.com 활동 시 자동 갱신)</div>
+      <div id="hookStatus" class="hint">Query ID 자동 감지 대기 중 (x.com 프로필 탭 이동 시 자동 갱신)</div>
     </div>
   </details>
 
